@@ -1,0 +1,26 @@
+# Binary builds
+*.exe
+PalworldModManager*.exe
+
+# Local data
+.palworld_mod_mgr_settings.json
+.palworld_mod_notes.json
+
+# Mod library - contains user's mods
+mod_library/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Build artifacts
+build/
+dist/
+*.spec
+PalworldModManager.spec
+
+# System
+.DS_Store
+Thumbs.db
+Desktop.ini
