@@ -1824,24 +1824,58 @@ class NexusAPI:
         return gid
 
     @classmethod
-    def search(cls, api_key: str, terms: str, sort: str = "popular", page: int = 1):
-        """搜索或浏览 Palworld 的 Mod。
+    def fetch_default_list(cls, api_key: str) -> list:
+        """拉取默认 Mod 列表 = trending + latest_added + latest_updated，去重。
+        共约 30 个，全是带完整信息的 Mod。这是进入下载标签时的默认展示。"""
+        seen, out = set(), []
+        for fn in (cls.fetch_trending, cls.fetch_latest_added, cls.fetch_latest_updated):
+            try:
+                for m in fn(api_key):
+                    mid = m.get("mod_id")
+                    if mid and mid not in seen:
+                        seen.add(mid)
+                        out.append(m)
+            except NexusError:
+                # 单个端点失败不阻塞整体；继续下一个
+                continue
+        return out
 
-        Nexus v1 搜索接口在顶层 /v1/mods，参数 game_id（数字）、terms、include_adult。
-        关键词为空时也会返回该游戏的所有 Mod（按 sort 排序）。
-        """
-        gid = cls.get_game_id(api_key)
-        params = {
-            "game_id": gid,
-            "terms": (terms or "").strip(),
-            "include_adult": "false",
-            "timeout": 15000,
-        }
-        if sort:
-            params["sort"] = sort
-        if page and page > 1:
-            params["page"] = page
-        return cls._request("/mods", api_key, params)
+    @classmethod
+    def fetch_all_ids(cls, api_key: str, period: str = "1m") -> list:
+        """拉取该游戏在指定时间窗口内更新过的所有 Mod 的 mod_id 列表。
+        已知可用：period ∈ {"1d","1w","1m"}，分别返回约 162 / 564 / 620 条 id。
+        返回的列表元素只有 mod_id / latest_file_update / latest_mod_activity，
+        完整信息需再调 get_mod()。"""
+        if period not in ("1d", "1w", "1m"):
+            period = "1m"
+        return cls._request(
+            f"/games/{cls.GAME}/mods/updated.json", api_key,
+            {"period": period})
+
+    @classmethod
+    def get_mod(cls, api_key: str, mod_id: int) -> dict:
+        """拉取单个 Mod 的完整信息。"""
+        return cls._request(f"/games/{cls.GAME}/mods/{mod_id}", api_key)
+
+    @classmethod
+    def fetch_trending(cls, api_key: str) -> list:
+        """拉取该游戏当前热门 Mod（固定 10 条）。"""
+        return cls._request(f"/games/{cls.GAME}/mods/trending.json", api_key)
+
+    @classmethod
+    def fetch_latest_added(cls, api_key: str) -> list:
+        """拉取该游戏最新添加的 Mod（固定 10 条）。"""
+        return cls._request(f"/games/{cls.GAME}/mods/latest_added.json", api_key)
+
+    @classmethod
+    def fetch_latest_updated(cls, api_key: str) -> list:
+        """拉取该游戏最近更新的 Mod（固定 10 条）。"""
+        return cls._request(f"/games/{cls.GAME}/mods/latest_updated.json", api_key)
+
+    @classmethod
+    def search(cls, api_key: str, terms: str, sort: str = "popular", page: int = 1):
+        """兼容旧调用：直接返回默认 30 个 Mod。"""
+        return cls.fetch_default_list(api_key)
 
     @classmethod
     def get_files(cls, api_key: str, mod_id: int) -> dict:
@@ -1883,10 +1917,13 @@ class DownloadTabPanel:
         self.root = None
         self.on_status = on_status
         self.search_results = []
+        self._all_mods_cache = []  # 最近一次拉取的完整 Mod 列表（用于本地过滤）
         self.current_mod = None
         self.current_files = []
         self.selected_file = None
         self.downloading = False
+        self._loading_all = False  # 后台「加载全部」进行中标记
+        self._load_all_cancel = False  # 后台加载取消标记
 
         frame = ttk.Frame(parent)
         self.frame = frame
@@ -1910,12 +1947,20 @@ class DownloadTabPanel:
         entry = ttk.Entry(sbar, textvariable=self.search_var)
         entry.pack(side="left", fill="x", expand=True, padx=4)
         entry.bind("<Return>", lambda e: self._do_search())
+        # 实时本地过滤：边输入边过滤（不重新拉取）
+        self.search_var.trace_add("write", lambda *_: self._local_filter())
         self.sort_var = tk.StringVar(value="热门")
         sort_cb = ttk.Combobox(sbar, textvariable=self.sort_var, width=11,
                                state="readonly", values=list(self.SORT_MAP.keys()))
         sort_cb.pack(side="left", padx=4)
+        # 切换排序时只本地重排，不重新拉取
+        self.sort_var.trace_add("write", lambda *_: self._local_filter())
         ttk.Button(sbar, text="搜索", command=self._do_search,
                    style="Accent.TButton").pack(side="left")
+        # 加载更多按钮：后台拉取最近一月约 620 个 Mod 完整信息
+        self.load_all_btn = ttk.Button(sbar, text="📋 加载全部 (~620)",
+                                       command=self._start_load_all)
+        self.load_all_btn.pack(side="left", padx=(4, 0))
 
         # ── 主体：左右分栏 ──
         paned = ttk.PanedWindow(frame, orient="horizontal")
@@ -2089,7 +2134,7 @@ class DownloadTabPanel:
 
     # ── 搜索 ──
     def _do_search(self, silent: bool = False):
-        if self.downloading:
+        if self.downloading or self._loading_all:
             return
         key = self._get_key()
         if not key:
@@ -2097,49 +2142,45 @@ class DownloadTabPanel:
                 messagebox.showwarning("需要 API Key",
                                        "请先点击右上角「🔑 设置/修改 Key」配置 Nexus API Key")
             return
-        terms = self.search_var.get().strip()
-        sort = self.SORT_MAP.get(self.sort_var.get(), "popular")
         self.res_tree.delete(*self.res_tree.get_children())
         self.search_results = []
+        self._all_mods_cache = []
         self.download_btn.configure(state="disabled")
-        self._set_status("正在搜索 Nexus Mods…")
-        threading.Thread(target=self._search_thread, args=(key, terms, sort, silent),
+        self._set_status("正在拉取 Palworld 热门 Mod…")
+        threading.Thread(target=self._search_thread, args=(key, silent),
                          daemon=True).start()
 
     def auto_load_if_ready(self):
-        """切换到下载标签时调用：有 API Key 且未加载过则自动拉取 Mod 列表"""
+        """切换到下载标签时调用：有 API Key 且未加载过则自动拉取默认 Mod 列表"""
         if getattr(self, "_auto_loaded", False):
             return
-        if self.downloading:
+        if self.downloading or self._loading_all:
             return
         if not self._get_key():
             return  # 没有 Key 时静默，不弹窗（用户首次进标签时引导其设置）
         self._auto_loaded = True
-        # 默认排序 = 热门，关键词留空 → Nexus 返回 Palworld 全部 Mod（按热门排序）
         try:
             self.sort_var.set("热门")
         except Exception:
             pass
         self._do_search(silent=True)
 
-    def _search_thread(self, key, terms, sort, silent=False):
+    def _search_thread(self, key, silent=False):
+        # 默认拉取 trending + latest_added + latest_updated（去重后约 30 条完整信息 Mod）
         try:
-            data = NexusAPI.search(key, terms, sort=sort, page=1)
-            if isinstance(data, list):
-                mods = data
-            elif isinstance(data, dict):
-                mods = (data.get("results") or data.get("mods")
-                        or data.get("data") or [])
-            else:
-                mods = []
+            mods = NexusAPI.fetch_default_list(key)
         except NexusError as e:
-            # 静默模式下只更新状态栏，不弹窗
             if silent:
                 self._ui(self._search_silent_fail, str(e))
             else:
                 self._ui(self._search_error, str(e))
             return
-        self._ui(self._search_done, mods, silent)
+        if not isinstance(mods, list):
+            mods = []
+        self._ui(self._search_done, mods,
+                 self.search_var.get().strip(),
+                 self.SORT_MAP.get(self.sort_var.get(), "popular"),
+                 silent)
 
     def _search_silent_fail(self, msg):
         self._auto_loaded = False  # 允许下次重试
@@ -2149,20 +2190,159 @@ class DownloadTabPanel:
         self._set_status("搜索失败：" + msg)
         messagebox.showerror("搜索失败", msg)
 
-    def _search_done(self, mods, silent=False):
-        self.search_results = mods
+    def _local_filter(self):
+        """用缓存的 _all_mods_cache 重新做本地过滤 + 排序 + 渲染（不重新拉取网络）"""
+        if not getattr(self, "_all_mods_cache", None):
+            return
+        self._search_done(
+            self._all_mods_cache,
+            terms=self.search_var.get().strip(),
+            sort=self.SORT_MAP.get(self.sort_var.get(), "popular"),
+            silent=True)
+
+    def _start_load_all(self):
+        """点击「加载全部 ~620」按钮：后台拉取最近一月所有 Mod 的完整信息"""
+        if self._loading_all or self.downloading:
+            return
+        key = self._get_key()
+        if not key:
+            messagebox.showwarning("需要 API Key",
+                                   "请先配置 Nexus API Key")
+            return
+        if not messagebox.askyesno("加载全部 Mod",
+                                   "将从 Nexus 拉取最近一月约 620 个 Mod 的完整信息\n"
+                                   "受 Nexus 限流（1 请求/秒），预计耗时 10–15 分钟。\n\n"
+                                   "是否继续？"):
+            return
+        self._loading_all = True
+        self._load_all_cancel = False
+        # 切换按钮为「取消」
+        self.load_all_btn.configure(text="⏹ 取消加载", command=self._cancel_load_all)
+        self._set_status("开始加载全部 Mod（后台进行中）…")
+        threading.Thread(target=self._load_all_thread, args=(key,), daemon=True).start()
+
+    def _cancel_load_all(self):
+        self._load_all_cancel = True
+        self.load_all_btn.configure(text="📋 加载全部 (~620)", command=self._start_load_all)
+        self._set_status("已请求取消加载…")
+
+    def _load_all_thread(self, key):
+        try:
+            ids = NexusAPI.fetch_all_ids(key, period="1m")
+        except NexusError as e:
+            self._ui(self._load_all_done, None, f"获取 Mod 列表失败：{e}")
+            return
+        total = len(ids)
+        if total == 0:
+            self._ui(self._load_all_done, [], "没有可加载的 Mod")
+            return
+        # 合并到现有缓存（去重），按需逐个拉取完整信息
+        existing = {m.get("mod_id"): m for m in self._all_mods_cache}
+        new_mods = []
+        for i, item in enumerate(ids):
+            if self._load_all_cancel:
+                self._ui(self._load_all_done, new_mods, "已取消")
+                return
+            mid = item.get("mod_id")
+            if not mid or mid in existing:
+                continue
+            try:
+                detail = NexusAPI.get_mod(key, mid)
+                # 用完整详情替换简化版
+                if isinstance(detail, dict):
+                    new_mods.append(detail)
+            except NexusError:
+                continue  # 单个失败跳过
+            # 进度反馈（每 10 个或最后一个）
+            if (i + 1) % 10 == 0 or i + 1 == total:
+                pct = int((i + 1) * 100 / total)
+                self._ui(self._load_all_progress, i + 1, total, pct, list(new_mods))
+        self._ui(self._load_all_done, new_mods, f"加载完成 {len(new_mods)} 个新 Mod")
+
+    def _load_all_progress(self, done, total, pct, new_mods):
+        # 合并新加载的到缓存
+        existing_ids = {m.get("mod_id") for m in self._all_mods_cache}
+        for m in new_mods:
+            if m.get("mod_id") not in existing_ids:
+                self._all_mods_cache.append(m)
+        # 重新渲染
+        self._local_filter()
+        self._set_status(f"加载全部：{done}/{total} ({pct}%)")
+
+    def _load_all_done(self, new_mods, msg):
+        self._loading_all = False
+        self.load_all_btn.configure(text="📋 加载全部 (~620)", command=self._start_load_all)
+        if new_mods is None:
+            self._set_status(msg)
+            messagebox.showerror("加载失败", msg)
+            return
+        # 最终合并
+        if new_mods:
+            existing_ids = {m.get("mod_id") for m in self._all_mods_cache}
+            added = 0
+            for m in new_mods:
+                if m.get("mod_id") not in existing_ids:
+                    self._all_mods_cache.append(m)
+                    added += 1
+            self._local_filter()
+            self._set_status(f"✅ {msg} · 缓存共 {len(self._all_mods_cache)} 个 Mod")
+        else:
+            self._set_status(msg)
+            if "取消" not in msg and "失败" not in msg:
+                messagebox.showinfo("加载完成", msg)
+
+    def _search_done(self, mods, terms="", sort="popular", silent=False):
+        """本地排序 + 关键词过滤，再渲染到列表。"""
+        if not isinstance(mods, list):
+            mods = []
+        # 注意：mods 是「增量」时（_load_all_progress 调用），不替换缓存；
+        # 仅当 mods 是完整集合时（_search_thread 调用）才覆盖缓存。
+        if mods and len(mods) > 0 and not getattr(self, "_all_mods_cache", None):
+            self._all_mods_cache = list(mods)
+        elif mods and len(mods) >= len(getattr(self, "_all_mods_cache", [])):
+            # _search_thread / _local_filter 调来的完整集（>= 当前缓存大小才覆盖）
+            self._all_mods_cache = list(mods)
+        # 本地排序
+        def _k(m):
+            if sort == "newest":
+                return m.get("created_timestamp") or 0
+            if sort == "updated":
+                return m.get("updated_timestamp") or 0
+            if sort == "top":
+                return m.get("endorsement_count") or 0
+            # popular / 默认：综合 = downloads*1 + endorsement*10
+            dl = m.get("mod_downloads") or m.get("downloads") or 0
+            ed = m.get("endorsement_count") or m.get("endorsement") or 0
+            return dl + ed * 10
+        sorted_mods = sorted(self._all_mods_cache, key=_k, reverse=True)
+        # 本地关键词过滤（匹配 name / summary / author）
+        if terms:
+            t = terms.lower()
+            sorted_mods = [m for m in sorted_mods if
+                           t in str(m.get("name", "")).lower()
+                           or t in str(m.get("summary", "")).lower()
+                           or t in str(m.get("author", "")).lower()]
+        self.search_results = sorted_mods
         self.res_tree.delete(*self.res_tree.get_children())
-        for i, m in enumerate(mods):
+        for i, m in enumerate(sorted_mods):
             name = str(m.get("name", ""))
             author = str(m.get("author", ""))
             version = str(m.get("version", "") or "")
-            downloads = m.get("downloads", 0) or 0
-            endorse = m.get("endorsement_count", 0) or 0
+            dl = m.get("mod_downloads") or m.get("downloads") or 0
+            ed = m.get("endorsement_count") or m.get("endorsement") or 0
             self.res_tree.insert("", "end", iid=str(i), values=(
-                name, author, version, f"{downloads:,}", f"{endorse:,}"))
-        self._set_status(f"找到 {len(mods)} 个 Mod")
-        if not mods and not silent:
-            messagebox.showinfo("无结果", "未找到相关 Mod，换个关键词试试")
+                name, author, version, f"{dl:,}", f"{ed:,}"))
+        total = len(self._all_mods_cache)
+        shown = len(sorted_mods)
+        if terms and shown != total:
+            self._set_status(f"已加载 {total} 个 Mod · 显示 {shown} 个（按关键词「{terms}」过滤）")
+        else:
+            self._set_status(f"已加载 Palworld Mod {total} 个（热门/最新/最近更新合并去重）")
+        if not sorted_mods and not silent and total > 0:
+            if terms:
+                messagebox.showinfo("无结果", f"在 {total} 个 Mod 中未匹配到「{terms}」")
+            else:
+                messagebox.showinfo("无结果", "未找到相关 Mod")
 
     # ── 选择 Mod → 加载文件 ──
     def _on_result_select(self, event):
