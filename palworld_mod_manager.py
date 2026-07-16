@@ -1754,6 +1754,8 @@ class NexusAPI:
     # 限流：非会员 1 请求/秒；加锁保证 API 调用间隔
     _last_call = 0.0
     _rate_lock = threading.Lock()
+    # 缓存 game 域名的数字 id（Nexus 用数字 id 而非域名做查询参数）
+    _game_id_cache: int | None = None
 
     @classmethod
     def _rate_limit(cls):
@@ -1810,13 +1812,36 @@ class NexusAPI:
         return cls._request("/users/validate", api_key)
 
     @classmethod
+    def get_game_id(cls, api_key: str, force: bool = False) -> int:
+        """获取 Palworld 的数字 game_id（自动缓存）。Nexus API 用数字 id 而非域名做查询参数。"""
+        if cls._game_id_cache and not force:
+            return cls._game_id_cache
+        data = cls._request(f"/games/{cls.GAME}.json", api_key)
+        gid = int(data.get("id") or data.get("game_id") or 0)
+        if not gid:
+            raise NexusError(f"无法从 Nexus 获取 {cls.GAME} 的 game_id：返回数据异常")
+        cls._game_id_cache = gid
+        return gid
+
+    @classmethod
     def search(cls, api_key: str, terms: str, sort: str = "popular", page: int = 1):
-        if terms and terms.strip():
-            return cls._request(
-                f"/games/{cls.GAME}/mods/search", api_key,
-                {"terms": terms.strip(), "sort": sort, "page": page})
-        # 无关键词时浏览该游戏全部 Mod
-        return cls._request(f"/games/{cls.GAME}/mods", api_key, {"page": page})
+        """搜索或浏览 Palworld 的 Mod。
+
+        Nexus v1 搜索接口在顶层 /v1/mods，参数 game_id（数字）、terms、include_adult。
+        关键词为空时也会返回该游戏的所有 Mod（按 sort 排序）。
+        """
+        gid = cls.get_game_id(api_key)
+        params = {
+            "game_id": gid,
+            "terms": (terms or "").strip(),
+            "include_adult": "false",
+            "timeout": 15000,
+        }
+        if sort:
+            params["sort"] = sort
+        if page and page > 1:
+            params["page"] = page
+        return cls._request("/mods", api_key, params)
 
     @classmethod
     def get_files(cls, api_key: str, mod_id: int) -> dict:
@@ -2020,6 +2045,9 @@ class DownloadTabPanel:
             self.refresh()
             messagebox.showinfo("验证成功",
                                 f"API Key 有效\n用户：{name}\n会员：{prem}")
+            # 验证成功后自动加载 Palworld Mod 列表（用户当前就在下载标签）
+            self._auto_loaded = False
+            self.auto_load_if_ready()
         except NexusError as e:
             messagebox.showerror("验证失败", str(e))
 
@@ -2060,13 +2088,14 @@ class DownloadTabPanel:
             pass
 
     # ── 搜索 ──
-    def _do_search(self):
+    def _do_search(self, silent: bool = False):
         if self.downloading:
             return
         key = self._get_key()
         if not key:
-            messagebox.showwarning("需要 API Key",
-                                   "请先点击右上角「🔑 设置/修改 Key」配置 Nexus API Key")
+            if not silent:
+                messagebox.showwarning("需要 API Key",
+                                       "请先点击右上角「🔑 设置/修改 Key」配置 Nexus API Key")
             return
         terms = self.search_var.get().strip()
         sort = self.SORT_MAP.get(self.sort_var.get(), "popular")
@@ -2074,28 +2103,53 @@ class DownloadTabPanel:
         self.search_results = []
         self.download_btn.configure(state="disabled")
         self._set_status("正在搜索 Nexus Mods…")
-        threading.Thread(target=self._search_thread, args=(key, terms, sort),
+        threading.Thread(target=self._search_thread, args=(key, terms, sort, silent),
                          daemon=True).start()
 
-    def _search_thread(self, key, terms, sort):
+    def auto_load_if_ready(self):
+        """切换到下载标签时调用：有 API Key 且未加载过则自动拉取 Mod 列表"""
+        if getattr(self, "_auto_loaded", False):
+            return
+        if self.downloading:
+            return
+        if not self._get_key():
+            return  # 没有 Key 时静默，不弹窗（用户首次进标签时引导其设置）
+        self._auto_loaded = True
+        # 默认排序 = 热门，关键词留空 → Nexus 返回 Palworld 全部 Mod（按热门排序）
+        try:
+            self.sort_var.set("热门")
+        except Exception:
+            pass
+        self._do_search(silent=True)
+
+    def _search_thread(self, key, terms, sort, silent=False):
         try:
             data = NexusAPI.search(key, terms, sort=sort, page=1)
             if isinstance(data, list):
                 mods = data
             elif isinstance(data, dict):
-                mods = data.get("results") or data.get("mods") or []
+                mods = (data.get("results") or data.get("mods")
+                        or data.get("data") or [])
             else:
                 mods = []
         except NexusError as e:
-            self._ui(self._search_error, str(e))
+            # 静默模式下只更新状态栏，不弹窗
+            if silent:
+                self._ui(self._search_silent_fail, str(e))
+            else:
+                self._ui(self._search_error, str(e))
             return
-        self._ui(self._search_done, mods)
+        self._ui(self._search_done, mods, silent)
+
+    def _search_silent_fail(self, msg):
+        self._auto_loaded = False  # 允许下次重试
+        self._set_status("自动加载失败：" + msg)
 
     def _search_error(self, msg):
         self._set_status("搜索失败：" + msg)
         messagebox.showerror("搜索失败", msg)
 
-    def _search_done(self, mods):
+    def _search_done(self, mods, silent=False):
         self.search_results = mods
         self.res_tree.delete(*self.res_tree.get_children())
         for i, m in enumerate(mods):
@@ -2107,7 +2161,7 @@ class DownloadTabPanel:
             self.res_tree.insert("", "end", iid=str(i), values=(
                 name, author, version, f"{downloads:,}", f"{endorse:,}"))
         self._set_status(f"找到 {len(mods)} 个 Mod")
-        if not mods:
+        if not mods and not silent:
             messagebox.showinfo("无结果", "未找到相关 Mod，换个关键词试试")
 
     # ── 选择 Mod → 加载文件 ──
@@ -2511,6 +2565,7 @@ class PalworldModManager:
         self.download_panel._app = self
         self.download_panel.root = self.root
         self.notebook.add(self.download_panel.frame, text="  ⬇️ 下载(Nexus)  ")
+        self.download_tab_index = len(self.game_tab_order) + 1
 
         active = self.settings.get("active_tab", 0)
         max_idx = len(self.notebook.tabs()) - 1
@@ -2574,6 +2629,13 @@ class PalworldModManager:
                 f"📂 {panel.dir_path}" if panel.dir_path else "⚠️ 目录未设置，请先自动检测"
             )
         self._update_dir_status()
+        # 进入「下载(Nexus)」标签时自动加载 Palworld Mod 列表
+        try:
+            cur = self.notebook.index(self.notebook.select())
+            if cur == self.download_tab_index:
+                self.download_panel.auto_load_if_ready()
+        except Exception:
+            pass
 
     def _update_dir_status(self):
         lines = []
