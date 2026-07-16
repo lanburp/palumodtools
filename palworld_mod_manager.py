@@ -17,6 +17,11 @@ import zipfile
 import threading
 import webbrowser
 import re
+import time
+import datetime
+import urllib.request
+import urllib.parse
+import urllib.error
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, simpledialog
 
@@ -838,6 +843,7 @@ class Settings:
         "active_tab": 0,
         "window_geometry": "1100x700",
         "ue4ss_hide_system": True,
+        "nexus_api_key": "",
     }
 
     @classmethod
@@ -1732,6 +1738,588 @@ class LibraryTabPanel:
             self.on_status(msg)
 
 
+# ═══════════════════════════════════════════════════════════
+# Nexus Mods API（应用中直接下载，无需跳转浏览器）
+# ═══════════════════════════════════════════════════════════
+class NexusError(Exception):
+    """Nexus API 调用相关的错误"""
+    pass
+
+
+class NexusAPI:
+    """Nexus Mods v1 API 封装（需用户免费的 API Key）"""
+    BASE = "https://api.nexusmods.com/v1"
+    GAME = "palworld"
+    UA = "PalworldModManager/1.0 (tkinter)"
+    # 限流：非会员 1 请求/秒；加锁保证 API 调用间隔
+    _last_call = 0.0
+    _rate_lock = threading.Lock()
+
+    @classmethod
+    def _rate_limit(cls):
+        with cls._rate_lock:
+            now = time.time()
+            wait = 1.1 - (now - cls._last_call)
+            if wait > 0:
+                time.sleep(wait)
+            cls._last_call = time.time()
+
+    @classmethod
+    def _headers(cls, api_key: str) -> dict:
+        return {
+            "apikey": api_key,
+            "Accept": "application/json",
+            "User-Agent": cls.UA,
+        }
+
+    @classmethod
+    def _request(cls, path: str, api_key: str, params: dict | None = None):
+        cls._rate_limit()
+        url = cls.BASE + path
+        if params:
+            url += "?" + urllib.parse.urlencode(params)
+        req = urllib.request.Request(
+            url, headers=cls._headers(api_key), method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as e:
+            body = ""
+            try:
+                body = e.read().decode("utf-8", "ignore")
+            except Exception:
+                pass
+            raise NexusError(cls._http_error_message(e.code, body))
+        except urllib.error.URLError as e:
+            raise NexusError(f"网络错误：{e.reason}")
+        except Exception as e:
+            raise NexusError(f"请求失败：{e}")
+
+    @staticmethod
+    def _http_error_message(code: int, body: str) -> str:
+        if code in (401, 403):
+            return "API Key 无效或无权限（请在 Nexus 账户 → API Access 生成 Key）"
+        if code == 429:
+            return "请求过于频繁，Nexus 正在限流，请稍候几秒再试"
+        if code == 404:
+            return "未找到该资源（Mod 或文件可能已失效/下架）"
+        return f"Nexus 返回错误 {code}：{body[:200]}"
+
+    @classmethod
+    def validate_key(cls, api_key: str) -> dict:
+        return cls._request("/users/validate", api_key)
+
+    @classmethod
+    def search(cls, api_key: str, terms: str, sort: str = "popular", page: int = 1):
+        if terms and terms.strip():
+            return cls._request(
+                f"/games/{cls.GAME}/mods/search", api_key,
+                {"terms": terms.strip(), "sort": sort, "page": page})
+        # 无关键词时浏览该游戏全部 Mod
+        return cls._request(f"/games/{cls.GAME}/mods", api_key, {"page": page})
+
+    @classmethod
+    def get_files(cls, api_key: str, mod_id: int) -> dict:
+        return cls._request(f"/games/{cls.GAME}/mods/{mod_id}/files", api_key)
+
+    @classmethod
+    def get_download_url(cls, api_key: str, mod_id: int, file_id: int) -> list:
+        return cls._request(
+            f"/games/{cls.GAME}/mods/{mod_id}/files/{file_id}/download_link", api_key)
+
+    @classmethod
+    def download_file(cls, url: str, dest: str, progress_cb=None):
+        req = urllib.request.Request(url, headers={
+            "User-Agent": cls.UA,
+            "Referer": "https://www.nexusmods.com/",
+        })
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            total = int(resp.headers.get("Content-Length", "0") or "0")
+            downloaded = 0
+            with open(dest, "wb") as f:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb:
+                        progress_cb(downloaded, total)
+        return dest
+
+
+class DownloadTabPanel:
+    """Nexus Mods 下载标签页：搜索 / 浏览 / 一键下载（全程在应用内完成）"""
+    SORT_MAP = {"热门": "popular", "最新": "newest",
+                "最高评分": "top", "最近更新": "updated"}
+
+    def __init__(self, parent, on_status=None):
+        self._app = None
+        self.root = None
+        self.on_status = on_status
+        self.search_results = []
+        self.current_mod = None
+        self.current_files = []
+        self.selected_file = None
+        self.downloading = False
+
+        frame = ttk.Frame(parent)
+        self.frame = frame
+
+        # ── API Key 状态栏 ──
+        topbar = ttk.Frame(frame)
+        topbar.pack(fill="x", pady=(0, 6))
+        self.key_status_var = tk.StringVar(value="⚠️ 未配置 Nexus API Key")
+        ttk.Label(topbar, textvariable=self.key_status_var,
+                  style="Muted.TLabel").pack(side="left")
+        ttk.Button(topbar, text="❓ 如何获取", command=self._show_api_help
+                   ).pack(side="right", padx=4)
+        ttk.Button(topbar, text="🔑 设置/修改 Key", command=self._set_api_key,
+                   style="Accent.TButton").pack(side="right")
+
+        # ── 搜索栏 ──
+        sbar = ttk.Frame(frame)
+        sbar.pack(fill="x", pady=(0, 6))
+        ttk.Label(sbar, text="🔍").pack(side="left", padx=(0, 4))
+        self.search_var = tk.StringVar()
+        entry = ttk.Entry(sbar, textvariable=self.search_var)
+        entry.pack(side="left", fill="x", expand=True, padx=4)
+        entry.bind("<Return>", lambda e: self._do_search())
+        self.sort_var = tk.StringVar(value="热门")
+        sort_cb = ttk.Combobox(sbar, textvariable=self.sort_var, width=11,
+                               state="readonly", values=list(self.SORT_MAP.keys()))
+        sort_cb.pack(side="left", padx=4)
+        ttk.Button(sbar, text="搜索", command=self._do_search,
+                   style="Accent.TButton").pack(side="left")
+
+        # ── 主体：左右分栏 ──
+        paned = ttk.PanedWindow(frame, orient="horizontal")
+        paned.pack(fill="both", expand=True)
+
+        # 左侧：搜索结果
+        left = ttk.Frame(paned)
+        cols = ("name", "author", "version", "downloads", "endorse")
+        self.res_tree = ttk.Treeview(left, columns=cols, show="headings",
+                                     selectmode="browse")
+        self.res_tree.heading("name", text="名称")
+        self.res_tree.heading("author", text="作者")
+        self.res_tree.heading("version", text="版本")
+        self.res_tree.heading("downloads", text="下载量")
+        self.res_tree.heading("endorse", text="推荐")
+        self.res_tree.column("name", width=210)
+        self.res_tree.column("author", width=90)
+        self.res_tree.column("version", width=70)
+        self.res_tree.column("downloads", width=75, anchor="center")
+        self.res_tree.column("endorse", width=60, anchor="center")
+        rsb = ttk.Scrollbar(left, orient="vertical", command=self.res_tree.yview)
+        self.res_tree.configure(yscrollcommand=rsb.set)
+        self.res_tree.pack(side="left", fill="both", expand=True)
+        rsb.pack(side="right", fill="y")
+        self.res_tree.bind("<<TreeviewSelect>>", self._on_result_select)
+        paned.add(left, weight=3)
+
+        # 右侧：详情 + 文件 + 下载
+        right = ttk.Frame(paned)
+        paned.add(right, weight=2)
+
+        self.mod_name_var = tk.StringVar(value="— 未选择 Mod —")
+        ttk.Label(right, textvariable=self.mod_name_var,
+                  style="Heading.TLabel").pack(anchor="w", pady=(2, 2))
+        self.mod_info_var = tk.StringVar(value="")
+        ttk.Label(right, textvariable=self.mod_info_var,
+                  style="Muted.TLabel").pack(anchor="w", pady=(0, 4))
+
+        sum_frame = ttk.Frame(right)
+        sum_frame.pack(fill="x", pady=(0, 6))
+        self.summary_text = tk.Text(sum_frame, height=4, wrap="word",
+                                    bg=Theme.ENTRY_BG, fg=Theme.FG,
+                                    font=("Microsoft YaHei UI", 9),
+                                    relief="flat", state="disabled")
+        self.summary_text.pack(fill="x")
+
+        ttk.Label(right, text="📂 可选文件（双击或选中后下载）",
+                  style="Muted.TLabel").pack(anchor="w", pady=(2, 2))
+        fcols = ("fname", "fver", "fsize")
+        self.file_tree = ttk.Treeview(right, columns=fcols, show="headings",
+                                      selectmode="browse", height=6)
+        self.file_tree.heading("fname", text="文件名")
+        self.file_tree.heading("fver", text="版本")
+        self.file_tree.heading("fsize", text="大小")
+        self.file_tree.column("fname", width=210)
+        self.file_tree.column("fver", width=60)
+        self.file_tree.column("fsize", width=75, anchor="center")
+        fsb = ttk.Scrollbar(right, orient="vertical", command=self.file_tree.yview)
+        self.file_tree.configure(yscrollcommand=fsb.set)
+        self.file_tree.pack(side="left", fill="both", expand=True)
+        fsb.pack(side="right", fill="y")
+        self.file_tree.bind("<<TreeviewSelect>>", self._on_file_select)
+        self.file_tree.bind("<Double-1>", self._on_file_double)
+
+        # 下载按钮 + 进度
+        dl_frame = ttk.Frame(right)
+        dl_frame.pack(fill="x", pady=(6, 2))
+        self.download_btn = ttk.Button(dl_frame, text="⬇️ 下载所选文件",
+                                       command=self._on_download_click,
+                                       style="Accent.TButton", state="disabled")
+        self.download_btn.pack(fill="x")
+
+        self.progress = ttk.Progressbar(right, orient="horizontal",
+                                        mode="determinate", maximum=100)
+        self.progress.pack(fill="x", pady=(4, 0))
+        self.progress_label = tk.StringVar(value="")
+        ttk.Label(right, textvariable=self.progress_label,
+                  style="Muted.TLabel").pack(anchor="w")
+
+    # ── 基础辅助 ──
+    def _get_key(self) -> str:
+        if self._app:
+            return self._app.settings.get("nexus_api_key", "").strip()
+        return ""
+
+    def _ui(self, fn, *args):
+        """在主线程安全地调度 UI 更新"""
+        if self.root:
+            self.root.after(0, fn, *args)
+        elif self._app:
+            self._app.root.after(0, fn, *args)
+
+    def _set_status(self, msg: str):
+        if self.on_status:
+            self.on_status(msg)
+
+    def refresh(self):
+        key = self._get_key()
+        if key:
+            self.key_status_var.set("✅ 已配置 Nexus API Key")
+        else:
+            self.key_status_var.set("⚠️ 未配置 Nexus API Key（下载前需先设置）")
+
+    # ── API Key 管理 ──
+    def _set_api_key(self):
+        if not self._app:
+            return
+        old = self._get_key()
+        new = simpledialog.askstring(
+            "Nexus API Key",
+            "粘贴你的 Nexus Mods API Key\n（免费获取：Nexus 账户 → API Access）",
+            initialvalue=old, parent=self.frame)
+        if new is None:
+            return
+        new = new.strip()
+        if not new:
+            self._app.settings["nexus_api_key"] = ""
+            Settings.save(self._app.settings)
+            self.refresh()
+            return
+        try:
+            user = NexusAPI.validate_key(new)
+            name = user.get("name", "?")
+            prem = "是" if user.get("is_premium") else "否"
+            self._app.settings["nexus_api_key"] = new
+            Settings.save(self._app.settings)
+            self.refresh()
+            messagebox.showinfo("验证成功",
+                                f"API Key 有效\n用户：{name}\n会员：{prem}")
+        except NexusError as e:
+            messagebox.showerror("验证失败", str(e))
+
+    def _show_api_help(self):
+        url = "https://www.nexusmods.com/users/myaccount?tab=api%20access"
+        dlg = tk.Toplevel(self.frame)
+        dlg.title("如何获取 Nexus API Key")
+        dlg.configure(bg=Theme.BG)
+        dlg.transient(self.frame)
+        dlg.grab_set()
+        dlg.resizable(False, False)
+        ttk.Label(dlg, text="获取免费 API Key 步骤：",
+                  style="Heading.TLabel", background=Theme.BG
+                  ).pack(padx=20, pady=(15, 8))
+        steps = ("1. 登录 Nexus Mods 网站（nexusmods.com）\n"
+                 "2. 右上角头像 → Account → API Access\n"
+                 "3. 生成 Personal API Key（完全免费）\n"
+                 "4. 复制并粘贴到本工具的「设置/修改 Key」")
+        ttk.Label(dlg, text=steps, background=Theme.BG, justify="left",
+                  font=("Microsoft YaHei UI", 10)).pack(padx=20, pady=(0, 10))
+        row = ttk.Frame(dlg)
+        row.pack(pady=(0, 12))
+        url_var = tk.StringVar(value=url)
+        e = ttk.Entry(row, textvariable=url_var, width=46, state="readonly")
+        e.pack(side="left", padx=5)
+        ttk.Button(row, text="复制链接",
+                   command=lambda: self._copy(url)).pack(side="left", padx=2)
+        ttk.Button(row, text="打开网页",
+                   command=lambda: webbrowser.open(url)).pack(side="left", padx=2)
+        center_window(dlg, 470, 250)
+        dlg.wait_window()
+
+    def _copy(self, text):
+        try:
+            self.frame.clipboard_clear()
+            self.frame.clipboard_append(text)
+        except Exception:
+            pass
+
+    # ── 搜索 ──
+    def _do_search(self):
+        if self.downloading:
+            return
+        key = self._get_key()
+        if not key:
+            messagebox.showwarning("需要 API Key",
+                                   "请先点击右上角「🔑 设置/修改 Key」配置 Nexus API Key")
+            return
+        terms = self.search_var.get().strip()
+        sort = self.SORT_MAP.get(self.sort_var.get(), "popular")
+        self.res_tree.delete(*self.res_tree.get_children())
+        self.search_results = []
+        self.download_btn.configure(state="disabled")
+        self._set_status("正在搜索 Nexus Mods…")
+        threading.Thread(target=self._search_thread, args=(key, terms, sort),
+                         daemon=True).start()
+
+    def _search_thread(self, key, terms, sort):
+        try:
+            data = NexusAPI.search(key, terms, sort=sort, page=1)
+            if isinstance(data, list):
+                mods = data
+            elif isinstance(data, dict):
+                mods = data.get("results") or data.get("mods") or []
+            else:
+                mods = []
+        except NexusError as e:
+            self._ui(self._search_error, str(e))
+            return
+        self._ui(self._search_done, mods)
+
+    def _search_error(self, msg):
+        self._set_status("搜索失败：" + msg)
+        messagebox.showerror("搜索失败", msg)
+
+    def _search_done(self, mods):
+        self.search_results = mods
+        self.res_tree.delete(*self.res_tree.get_children())
+        for i, m in enumerate(mods):
+            name = str(m.get("name", ""))
+            author = str(m.get("author", ""))
+            version = str(m.get("version", "") or "")
+            downloads = m.get("downloads", 0) or 0
+            endorse = m.get("endorsement_count", 0) or 0
+            self.res_tree.insert("", "end", iid=str(i), values=(
+                name, author, version, f"{downloads:,}", f"{endorse:,}"))
+        self._set_status(f"找到 {len(mods)} 个 Mod")
+        if not mods:
+            messagebox.showinfo("无结果", "未找到相关 Mod，换个关键词试试")
+
+    # ── 选择 Mod → 加载文件 ──
+    def _on_result_select(self, event):
+        sel = self.res_tree.selection()
+        if not sel:
+            return
+        idx = int(sel[0])
+        if idx >= len(self.search_results):
+            return
+        mod = self.search_results[idx]
+        self.current_mod = mod
+        self._show_mod_detail(mod)
+        self.file_tree.delete(*self.file_tree.get_children())
+        self.current_files = []
+        self.selected_file = None
+        self.download_btn.configure(state="disabled")
+        self._set_status(f"正在加载文件列表：{mod.get('name', '')}")
+        threading.Thread(target=self._files_thread,
+                         args=(mod.get("mod_id"),), daemon=True).start()
+
+    def _show_mod_detail(self, mod):
+        self.mod_name_var.set(str(mod.get("name", ""))[:60])
+        author = str(mod.get("author", ""))
+        version = str(mod.get("version", "") or "")
+        downloads = mod.get("downloads", 0) or 0
+        updated = mod.get("updated_timestamp", 0) or 0
+        info = f"作者：{author}  |  版本：{version}  |  下载：{downloads:,}"
+        if updated:
+            try:
+                dt = datetime.datetime.fromtimestamp(updated).strftime("%Y-%m-%d")
+                info += f"  |  更新：{dt}"
+            except Exception:
+                pass
+        self.mod_info_var.set(info)
+        summary = str(mod.get("summary", "") or "").strip()
+        self.summary_text.configure(state="normal")
+        self.summary_text.delete("1.0", "end")
+        self.summary_text.insert("1.0", summary)
+        self.summary_text.configure(state="disabled")
+
+    def _files_thread(self, mod_id):
+        key = self._get_key()
+        try:
+            data = NexusAPI.get_files(key, mod_id)
+        except NexusError as e:
+            self._ui(self._files_error, str(e))
+            return
+        files = data.get("files", []) if isinstance(data, dict) else []
+        files = [f for f in files
+                 if f.get("status", "ok") in ("ok", "published", "", None)]
+        files.sort(key=lambda f: f.get("uploaded_timestamp", 0) or 0, reverse=True)
+        self._ui(self._files_done, files)
+
+    def _files_error(self, msg):
+        self._set_status("文件列表加载失败：" + msg)
+        messagebox.showerror("加载失败", msg)
+
+    def _files_done(self, files):
+        self.current_files = files
+        self.file_tree.delete(*self.file_tree.get_children())
+        for i, f in enumerate(files):
+            fname = str(f.get("name", ""))
+            fver = str(f.get("version", "") or "")
+            size_kb = f.get("size_kb", 0) or 0
+            size = format_size(size_kb * 1024) if size_kb else "未知"
+            self.file_tree.insert("", "end", iid=str(i),
+                                  values=(fname, fver, size))
+        self._set_status(f"该 Mod 共有 {len(files)} 个文件")
+
+    # ── 选择文件 ──
+    def _on_file_select(self, event):
+        sel = self.file_tree.selection()
+        if not sel:
+            self.selected_file = None
+            self.download_btn.configure(state="disabled")
+            return
+        idx = int(sel[0])
+        if idx >= len(self.current_files):
+            return
+        self.selected_file = self.current_files[idx]
+        if not self.downloading:
+            self.download_btn.configure(state="normal")
+
+    def _on_file_double(self, event):
+        self._on_file_select(event)
+        if self.selected_file and not self.downloading:
+            self._start_download()
+
+    def _on_download_click(self):
+        if self.selected_file and not self.downloading:
+            self._start_download()
+
+    # ── 下载流程 ──
+    def _start_download(self):
+        if not self.current_mod or not self.selected_file or self.downloading:
+            return
+        key = self._get_key()
+        if not key:
+            messagebox.showwarning("需要 API Key", "请先配置 Nexus API Key")
+            return
+        mod_id = self.current_mod.get("mod_id")
+        file_id = self.selected_file.get("file_id")
+        orig_name = str(self.selected_file.get("name", "")) or f"{mod_id}_{file_id}"
+        safe = re.sub(r'[\\/:*?"<>|]', "_", orig_name)
+        if not safe.lower().endswith((".zip", ".7z", ".rar", ".pak",
+                                       ".lua", ".dll", ".json", ".jsonc")):
+            safe += ".zip"
+
+        dl_dir = os.path.join(ModLibrary._base_dir(), ".downloads")
+        os.makedirs(dl_dir, exist_ok=True)
+        dest = os.path.join(dl_dir, safe)
+        base, ext = os.path.splitext(dest)
+        n = 1
+        while os.path.exists(dest):
+            dest = f"{base}_{n}{ext}"
+            n += 1
+
+        mod_name = str(self.current_mod.get("name", ""))
+        self.downloading = True
+        self.download_btn.configure(state="disabled")
+        self.progress["value"] = 0
+        self.progress_label.set(f"正在获取下载链接：{safe}")
+        self._set_status(f"开始下载：{mod_name}")
+        threading.Thread(target=self._download_thread,
+                         args=(key, mod_id, file_id, dest, mod_name, safe),
+                         daemon=True).start()
+
+    def _download_thread(self, key, mod_id, file_id, dest, mod_name, safe):
+        try:
+            links = NexusAPI.get_download_url(key, mod_id, file_id)
+            if not isinstance(links, list) or not links:
+                raise NexusError("未获取到下载链接")
+            uri = None
+            for ln in links:
+                u = ln.get("URI") or ln.get("uri")
+                if u:
+                    uri = u
+                    break
+            if not uri:
+                raise NexusError("下载链接为空（该文件可能需要 Nexus 会员）")
+            self._ui(self.progress_label.set, f"正在下载：{safe}")
+            NexusAPI.download_file(
+                uri, dest,
+                progress_cb=lambda d, t: self._ui(self._on_progress, d, t))
+            self._ui(self._on_download_done, dest, mod_id, mod_name, safe)
+        except NexusError as e:
+            self._ui(self._on_download_error, str(e))
+        except Exception as e:
+            self._ui(self._on_download_error, f"下载异常：{e}")
+
+    def _on_progress(self, downloaded, total):
+        if total:
+            self.progress["value"] = min(100, downloaded / total * 100)
+        self.progress_label.set(
+            f"{format_size(downloaded)} / {format_size(total) if total else '未知大小'}")
+
+    def _on_download_error(self, msg):
+        self.downloading = False
+        self.download_btn.configure(
+            state="normal" if self.selected_file else "disabled")
+        self.progress["value"] = 0
+        self.progress_label.set("下载失败")
+        self._set_status("下载失败：" + msg)
+        messagebox.showerror("下载失败", msg)
+
+    def _on_download_done(self, dest, mod_id, mod_name, safe):
+        self.downloading = False
+        self.progress["value"] = 100
+        self.progress_label.set(f"下载完成：{safe}")
+        self._set_status(f"下载完成：{mod_name}")
+
+        # 自动检测类型并加入仓库
+        detected = ModManager.detect_mod_type(dest)
+        if detected not in ModLibrary.TYPE_DIRS:
+            detected = "paks_mods"
+        lib_name = ModLibrary.add(dest, detected)
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+
+        if not lib_name:
+            messagebox.showwarning("加入仓库失败",
+                                   "该文件可能已存在于仓库中（同名）")
+            self.download_btn.configure(
+                state="normal" if self.selected_file else "disabled")
+            return
+
+        # 写入来源备注与更新时间
+        note = f"来源：Nexus Mods\nhttps://www.nexusmods.com/palworld/mods/{mod_id}"
+        NotesManager.set("_library_", lib_name, note)
+        NotesManager.set_time("_library_", lib_name,
+                              datetime.datetime.now().strftime("%Y-%m-%d"))
+        if self._app and hasattr(self._app, "library_panel"):
+            self._app.library_panel.refresh()
+
+        type_labels = {"paks_mods": "~mods (PAK)",
+                       "ue4ss_mods": "UE4SS Mods",
+                       "palschema": "PalSchema"}
+        ans = messagebox.askyesno(
+            "下载完成",
+            f"已下载并加入仓库：\n{lib_name}\n"
+            f"自动识别类型：{type_labels.get(detected, detected)}\n\n"
+            f"是否立即安装到游戏？")
+        self.download_btn.configure(
+            state="normal" if self.selected_file else "disabled")
+        if ans and self._app:
+            self._app._library_install_to_target(
+                self._app.library_panel, lib_name, detected)
+
+
 class PalworldModManager:
     def __init__(self):
         self.root = tk.Tk()
@@ -1918,8 +2506,15 @@ class PalworldModManager:
         self.notebook.add(self.library_panel.frame, text="  📦 Mod 仓库  ")
         self.library_tab_index = len(self.game_tab_order)
 
+        # Mod 下载 tab（Nexus，应用内直接下载，无需跳转浏览器）
+        self.download_panel = DownloadTabPanel(self.notebook, on_status=self._set_status)
+        self.download_panel._app = self
+        self.download_panel.root = self.root
+        self.notebook.add(self.download_panel.frame, text="  ⬇️ 下载(Nexus)  ")
+
         active = self.settings.get("active_tab", 0)
-        if 0 <= active <= self.library_tab_index:
+        max_idx = len(self.notebook.tabs()) - 1
+        if 0 <= active <= max_idx:
             self.notebook.select(active)
         self.notebook.bind("<<NotebookTabChanged>>", self._on_tab_changed)
 
@@ -2128,6 +2723,7 @@ class PalworldModManager:
         for key, panel in self.tabs.items():
             panel.refresh()
         self.library_panel.refresh()
+        self.download_panel.refresh()
         self._update_dir_status()
         self.status_var.set("已刷新全部")
 
